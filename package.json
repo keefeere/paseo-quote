@@ -1,6 +1,6 @@
 {
   "name": "paseo-quote",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "files": [
     "paseo-plugin.json",
     "index.client.tsx",
@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.10.1",
+    "@getpaseo/plugin": "^0.17.5",
     "@tanstack/react-query": "^5.90.11",
     "@types/react": "~19.2.0",
     "react": "19.1.0",

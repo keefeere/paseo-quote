@@ -2,6 +2,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { copyText } from "@getpaseo/plugin/client/react-native";
 import { Platform } from "react-native";
 import { sendReply, startSideChat, type SendBehavior } from "./actions";
+import { messages } from "./messages";
 import { formatQuote, formatReply, joinParagraph, type QuoteSource } from "./format";
 
 /*
@@ -61,6 +62,10 @@ interface DomEvent {
   stopPropagation(): void;
 }
 
+interface DomPointerEvent extends DomEvent {
+  readonly pointerType?: string;
+}
+
 interface DomKeyboardEvent extends DomEvent {
   readonly key: string;
   readonly shiftKey: boolean;
@@ -104,6 +109,7 @@ interface DomElement extends DomNode {
   querySelectorAll(selector: string): ArrayLike<DomElement>;
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
   appendChild<Child extends DomNode>(child: Child): Child;
   contains(node: DomNode | null): boolean;
   remove(): void;
@@ -482,12 +488,12 @@ button[hidden] { display: none; }
 const MARKUP = `
 <style>${STYLE}</style>
 <div class="panel" data-mode="bar">
-  <div class="bar" role="toolbar" aria-label="Selection">
-    <button data-action="quote" title="Quote into the message box">${svg(ICON.quote)}Quote</button>
-    <button data-action="reply" title="Reply to this passage">${svg(ICON.reply)}Reply</button>
-    <button data-action="side" title="Ask about this in a side chat">${svg(ICON.side)}Side chat</button>
+  <div class="bar" role="toolbar">
+    <button data-action="quote">${svg(ICON.quote)}</button>
+    <button data-action="reply">${svg(ICON.reply)}</button>
+    <button data-action="side">${svg(ICON.side)}</button>
     <span class="divider"></span>
-    <button data-action="copy" class="icon-only" title="Copy as Markdown">${svg(ICON.copy)}</button>
+    <button data-action="copy" class="icon-only">${svg(ICON.copy)}</button>
   </div>
   <div class="card">
     <div class="quote"></div>
@@ -495,10 +501,10 @@ const MARKUP = `
     <div class="footer">
       <span class="error" role="alert"></span>
       <span class="hint"></span>
-      <button data-action="cancel">Cancel</button>
-      <button data-action="add">Add to chat</button>
-      <button data-action="send" class="primary">Send</button>
-      <button data-action="ask" class="primary">Ask</button>
+      <button data-action="cancel"></button>
+      <button data-action="add"></button>
+      <button data-action="send" class="primary"></button>
+      <button data-action="ask" class="primary"></button>
     </div>
   </div>
 </div>
@@ -512,10 +518,103 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), Math.max(min, max));
 }
 
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/*
+ * Paseo evaluates this bundle once per installation, and the plugin is installed
+ * per daemon. With several daemons every installation would add its own bar, the
+ * topmost one would take every click, and Reply and Side chat would go to its
+ * daemon even when another daemon owns the agent (`Agent not found`). So all
+ * installations share one registry on the page: one bar, and every action that
+ * talks to a daemon goes to the installation whose daemon owns the agent.
+ */
+interface QuoteRegistry {
+  readonly clients: PluginClientContext[];
+  readonly owners: Map<string, PluginClientContext>;
+  dispose: (() => void) | null;
+}
+
+const REGISTRY_KEY = "__paseoQuoteV1";
+const PROBE_TIMEOUT_MS = 15_000;
+
+function registry(): QuoteRegistry {
+  const scope = globalThis as unknown as Record<string, QuoteRegistry | undefined>;
+  return (scope[REGISTRY_KEY] ??= { clients: [], owners: new Map(), dispose: null });
+}
+
+/** The first daemon that resolves the agent; `null` when none does. */
+function probeOwner(
+  clients: readonly PluginClientContext[],
+  agentId: string,
+): Promise<PluginClientContext | null> {
+  return new Promise((resolve) => {
+    let left = clients.length;
+    if (left === 0) resolve(null);
+    // An unreachable daemon must not keep the card busy forever.
+    window.setTimeout(() => resolve(null), PROBE_TIMEOUT_MS);
+    for (const candidate of clients) {
+      candidate.paseo.agents
+        .ref(agentId)
+        .refresh()
+        .then(
+          (result) => {
+            if (result?.agent) resolve(candidate);
+          },
+          () => {
+            // A daemon that cannot resolve the agent does not own it.
+          },
+        )
+        .finally(() => {
+          if (--left === 0) resolve(null);
+        });
+    }
+  });
+}
+
+/** The installation whose daemon owns `agentId`. */
+async function findOwner(
+  state: QuoteRegistry,
+  agentId: string,
+  notFound: string,
+): Promise<PluginClientContext> {
+  const { clients, owners } = state;
+  if (clients.length === 1) return clients[0]!;
+  const cached = owners.get(agentId);
+  if (cached && clients.includes(cached)) return cached;
+  const owner = await probeOwner([...clients], agentId);
+  if (!owner) throw new Error(notFound);
+  owners.set(agentId, owner);
+  return owner;
+}
+
 /** Installs the selection bar. Returns cleanup; a no-op off the web. */
 export function installSelectionBar(client: PluginClientContext): () => void {
   if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
 
+  const state = registry();
+  state.clients.push(client);
+  state.dispose ??= createSelectionBar(state);
+
+  let removed = false;
+  return () => {
+    if (removed) return;
+    removed = true;
+    const index = state.clients.indexOf(client);
+    if (index >= 0) state.clients.splice(index, 1);
+    for (const [agentId, owner] of state.owners) {
+      if (owner === client) state.owners.delete(agentId);
+    }
+    if (state.clients.length === 0) {
+      state.dispose?.();
+      state.dispose = null;
+    }
+  };
+}
+
+/** The one bar on the page, shared by every installation in `state`. */
+function createSelectionBar(state: QuoteRegistry): () => void {
   const host = document.createElement("div");
   host.setAttribute("data-paseo-quote", "");
   for (const [property, value] of [
@@ -537,6 +636,32 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   const error = shadow.querySelector(".error")!;
   const button = (action: string) =>
     shadow.querySelector(`[data-action="${action}"]`) as DomButton;
+
+  const t = (
+    key: Parameters<typeof messages.message>[0],
+    args?: { mod: string },
+  ): string => state.clients[0]!.i18n.t(messages, key, args ? { mod: args.mod } : undefined);
+
+  const setButton = (action: string, icon: keyof typeof ICON, label: string, title?: string) => {
+    const target = button(action);
+    target.innerHTML = `${svg(ICON[icon])}${escapeHtml(label)}`;
+    if (title !== undefined) target.setAttribute("title", title);
+    else target.removeAttribute("title");
+  };
+
+  const renderTexts = () => {
+    shadow.querySelector(".bar")?.setAttribute("aria-label", t("ariaSelection"));
+    setButton("quote", "quote", t("quote"), t("quoteTitle"));
+    setButton("reply", "reply", t("reply"), t("replyTitle"));
+    setButton("side", "side", t("sideChat"), t("sideChatTitle"));
+    button("copy").setAttribute("title", t("copy"));
+    button("cancel").textContent = t("cancel");
+    button("add").textContent = t("addToChat");
+    button("send").textContent = t("send");
+    button("ask").textContent = t("ask");
+  };
+
+  renderTexts();
 
   const field = document.createElement("textarea");
   field.setAttribute("slot", "input");
@@ -575,6 +700,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   let busy = false;
   let pending = 0;
   let flashTimer = 0;
+  let touchTranscript: DomElement | null = null;
 
   const setError = (message: string) => {
     error.textContent = message;
@@ -627,6 +753,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     snapshot = next;
     mode = "bar";
     panel.setAttribute("data-mode", "bar");
+    renderTexts();
     button("quote").disabled = !next.composer;
     button("reply").disabled = !next.composer && !next.agentId;
     button("side").disabled = !next.agentId;
@@ -649,16 +776,16 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     button("send").hidden = kind !== "reply" || !canSend;
     button("ask").hidden = kind !== "side";
     if (kind === "reply") {
-      field.placeholder = "Reply to this passage…";
+      field.placeholder = t("replyPlaceholder");
       hint.textContent =
         canSend && canAdd
-          ? `Enter — send · ${modKey()}+Enter — add`
+          ? t("hintSendAndAdd", { mod: modKey() })
           : canSend
-            ? "Enter — send"
-            : "Enter — add to chat";
+            ? t("hintSend")
+            : t("hintAdd");
     } else {
-      field.placeholder = "Ask about this in a side chat…";
-      hint.textContent = "Enter — ask · Shift+Enter — new line";
+      field.placeholder = t("sidePlaceholder");
+      hint.textContent = t("hintAsk");
     }
     place(snapshot.last, "below");
     field.focus({ preventScroll: true });
@@ -684,7 +811,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     if (appendToComposer(snapshot.composer, formatReply(snapshot.source, field.value))) {
       hide();
     } else {
-      setError("The message box is not available.");
+      setError(t("errorMessageBox"));
     }
   };
 
@@ -715,8 +842,9 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     const agentId = current.agentId;
     const text = formatReply(current.source, field.value);
     void run(async () => {
-      const outcome = await sendReply(client.paseo, agentId, text, readSendBehavior());
-      return outcome === "queued" ? "Queued — sends when the current turn ends" : undefined;
+      const owner = await findOwner(state, agentId, t("agentNotFound"));
+      const outcome = await sendReply(owner, agentId, text, readSendBehavior());
+      return outcome === "queued" ? t("queuedNote") : undefined;
     });
   };
 
@@ -726,12 +854,13 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     const agentId = current.agentId;
     const question = field.value;
     void run(async () => {
-      const side = await startSideChat(client.paseo, {
+      const owner = await findOwner(state, agentId, t("agentNotFound"));
+      const side = await startSideChat(owner, {
         agentId,
         quote: formatQuote(current.source),
         question,
       });
-      client.openPanel("side-chat", {
+      owner.openPanel("side-chat", {
         workspaceId: side.workspaceId,
         agentId: side.agentId,
         location: "explorer",
@@ -801,7 +930,12 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   const inside = (event: DomEvent) => event.target !== null && host.contains(event.target);
 
   const onPointerDown: DomListener = (event) => {
-    if (inside(event) || mode === "hidden") return;
+    if (inside(event)) return;
+    touchTranscript =
+      (event as DomPointerEvent).pointerType === "touch"
+        ? elementOf(event.target)?.closest(CHAT_SCROLL) ?? null
+        : null;
+    if (mode === "hidden") return;
     // An unsent reply survives a stray click; Escape or Cancel discards it.
     if ((mode === "reply" || mode === "side") && field.value.trim()) return;
     hide();
@@ -814,10 +948,31 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     if (event.shiftKey && !inside(event)) schedule();
   };
   const onSelectionChange: DomListener = () => {
-    // Show on release, not while dragging; hide as soon as the selection goes.
-    if (mode !== "bar") return;
     const selection = window.getSelection();
-    if (!selection || selection.isCollapsed) hide();
+    if (!selection || selection.isCollapsed) {
+      if (mode === "bar") hide();
+      return;
+    }
+    // A long press or a selection handle may update the range after pointerup,
+    // or after the browser cancels the pointer. Mouse selection still waits for release.
+    if (
+      touchTranscript && selection.rangeCount === 1 &&
+      elementOf(selection.getRangeAt(0).startContainer)?.closest(CHAT_SCROLL) === touchTranscript
+    ) schedule();
+  };
+  const onContextMenu: DomListener = (event) => {
+    if ((mode !== "hidden" && mode !== "bar") || event.defaultPrevented || inside(event)) return;
+    const target = elementOf(event.target);
+    const transcript = target?.closest(CHAT_SCROLL);
+    if (!transcript || transcript !== touchTranscript) return;
+    const pointerType = (event as DomPointerEvent).pointerType;
+    if (pointerType && pointerType !== "touch") return;
+    if (target?.closest('a, button, input, textarea, [contenteditable="true"]')) return;
+    const next = readSnapshot(host);
+    // Preserve the default menu if the gesture has not produced a usable selection.
+    if (!next?.composer || next.anchor.closest(CHAT_SCROLL) !== transcript) return;
+    event.preventDefault();
+    showBar(next);
   };
   const onViewportChange: DomListener = () => {
     if (mode === "bar") schedule();
@@ -827,6 +982,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
   document.addEventListener("pointerup", onPointerUp, true);
   document.addEventListener("keyup", onKeyUp, true);
   document.addEventListener("selectionchange", onSelectionChange);
+  document.addEventListener("contextmenu", onContextMenu, true);
   window.addEventListener("scroll", onViewportChange, true);
   window.addEventListener("resize", onViewportChange);
 
@@ -837,6 +993,7 @@ export function installSelectionBar(client: PluginClientContext): () => void {
     document.removeEventListener("pointerup", onPointerUp, true);
     document.removeEventListener("keyup", onKeyUp, true);
     document.removeEventListener("selectionchange", onSelectionChange);
+    document.removeEventListener("contextmenu", onContextMenu, true);
     window.removeEventListener("scroll", onViewportChange, true);
     window.removeEventListener("resize", onViewportChange);
     panel.removeEventListener("mousedown", onPanelPointerDown);

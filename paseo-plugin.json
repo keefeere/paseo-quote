@@ -2,6 +2,6 @@
   "id": "quote",
   "description": "Quote selected chat text into the message box, reply to a passage, or ask about it in a side chat",
   "requirements": {
-    "paseo": ">=0.10.1"
+    "paseo": ">=0.13.0"
   }
 }

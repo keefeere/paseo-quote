@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { buildSideChatSystemPrompt, sideChatTitle, type ChatTurn } from "./format";
+import { messages } from "./messages";
 
 type PaseoApi = PluginClientContext["paseo"];
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -26,11 +27,12 @@ const QUEUE_WAIT_MS = 6 * 60 * 60 * 1000;
  * queued reply waits here instead and is not shown in the composer's queue.
  */
 export async function sendReply(
-  paseo: PaseoApi,
+  client: PluginClientContext,
   agentId: string,
   text: string,
   behavior: SendBehavior,
 ): Promise<"sent" | "queued"> {
+  const paseo = client.paseo;
   const agent = paseo.agents.ref(agentId);
   if (behavior === "queue") {
     const status = (await agent.refresh())?.agent.status;
@@ -61,15 +63,17 @@ export interface SideChat {
  * recent main-chat turns travel as instructions so the question has context.
  */
 export async function startSideChat(
-  paseo: PaseoApi,
+  client: PluginClientContext,
   input: { agentId: string; quote: string; question: string },
 ): Promise<SideChat> {
+  const paseo = client.paseo;
+  const t = (key: Parameters<typeof messages.message>[0]) => client.i18n.t(messages, key);
   const parent = paseo.agents.ref(input.agentId);
   const [refetched, turns] = await Promise.all([parent.refresh(), readTurns(parent, 120)]);
   const snapshot = refetched?.agent ?? parent.current();
-  if (!snapshot) throw new Error("The main chat is not available.");
+  if (!snapshot) throw new Error(t("mainChatUnavailable"));
   const workspaceId = snapshot.workspaceId;
-  if (!workspaceId) throw new Error("The main chat has no workspace.");
+  if (!workspaceId) throw new Error(t("mainChatNoWorkspace"));
 
   const model = snapshot.model ?? snapshot.runtimeInfo?.model ?? null;
   const child = await paseo.workspaces.ref(workspaceId).agents.create({

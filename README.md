@@ -37,6 +37,10 @@ Copies the selection as Markdown: lists, tables, emphasis, and code fences survi
 Quotes of assistant messages keep their Markdown. Multi-line code becomes a fenced block rather
 than a quote.
 
+## Languages
+
+The selection bar and the side chat panel follow the app language: English and Ukrainian (`en`, `uk`), with other languages falling back to English.
+
 ## Install
 
 Requires Paseo 0.10.1 or later. Enable plugins under **Settings → Plugins**, then:
