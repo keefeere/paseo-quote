@@ -25,8 +25,9 @@ Enter follows **Settings → Default send** (interrupt, steer, or queue), as the
 
 Asks about the passage in a separate agent next to the main chat, so the main thread stays on
 track. It uses the same provider, model, mode, and thinking level, opens in the right-hand panel,
-and takes follow-ups there. **Open as tab** turns it into a regular chat tab. It is a subagent of
-the main chat and is archived with it.
+and takes follow-ups there. The panel uses Paseo's Markdown renderer for quoted passages and
+replies. **Open as tab** turns it into a regular chat tab. It is a subagent of the main chat and
+is archived with it.
 
 ![A side chat in the right-hand panel](images/04-side-chat.png)
 
@@ -77,8 +78,6 @@ Dismiss the bar by clicking elsewhere. Esc in the chat itself is Paseo's "interr
   the message box's queue, and is lost if the app reloads first.
 - A side chat is a fresh session: Paseo cannot fork a conversation. It sees the quote, the
   message it came from, and the last 8 turns of the main chat.
-- The side chat panel renders Markdown simply: code blocks and quotes, no emphasis. Open it as a
-  tab for the full renderer.
 
 ## Develop
 

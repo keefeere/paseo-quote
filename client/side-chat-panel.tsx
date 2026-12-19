@@ -1,6 +1,7 @@
 import { type PluginAgentPanelProps, useAgent, usePaseo, useTranslation } from "@getpaseo/plugin/client";
 import { messages } from "./messages";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
+import { Markdown } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   Platform,
@@ -12,48 +13,6 @@ import {
 } from "react-native";
 import { readTurns } from "./actions";
 import type { ChatTurn } from "./format";
-
-const MONO = Platform.select({
-  web: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-  ios: "Menlo",
-  default: "monospace",
-});
-
-type Block = { kind: "text" | "quote" | "code"; text: string };
-
-/** Enough Markdown structure to read a reply: fences, quotes, and paragraphs. */
-function splitBlocks(text: string): Block[] {
-  const blocks: Block[] = [];
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index]!;
-    const fence = line.match(/^\s*(`{3,}|~{3,})/);
-    if (fence) {
-      const body: string[] = [];
-      index += 1;
-      while (index < lines.length && !lines[index]!.trim().startsWith(fence[1]!)) {
-        body.push(lines[index]!);
-        index += 1;
-      }
-      index += 1;
-      blocks.push({ kind: "code", text: body.join("\n") });
-      continue;
-    }
-    const kind = /^\s*>/.test(line) ? "quote" : "text";
-    const body: string[] = [];
-    while (index < lines.length) {
-      const current = lines[index]!;
-      if (/^\s*(`{3,}|~{3,})/.test(current)) break;
-      if ((/^\s*>/.test(current) ? "quote" : "text") !== kind) break;
-      body.push(kind === "quote" ? current.replace(/^\s*> ?/, "") : current);
-      index += 1;
-    }
-    const joined = body.join("\n").replace(/^\n+|\n+$/g, "");
-    if (joined) blocks.push({ kind, text: joined });
-  }
-  return blocks;
-}
 
 function message(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -156,25 +115,6 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
         gap: 6,
         backgroundColor: theme.colors.surface2,
       },
-      assistantTurn: { gap: 8 },
-      text: { color: theme.colors.foreground, fontSize: 13, lineHeight: 19 },
-      quote: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 13,
-        lineHeight: 19,
-        paddingLeft: 9,
-        borderLeftWidth: 2,
-        borderLeftColor: theme.colors.border,
-      },
-      code: {
-        color: theme.colors.foreground,
-        fontFamily: MONO,
-        fontSize: 12,
-        lineHeight: 17,
-        padding: 8,
-        borderRadius: 6,
-        backgroundColor: theme.colors.surface1,
-      },
       muted: { color: theme.colors.foregroundMuted, fontSize: 12 },
       error: { color: theme.colors.statusDanger, fontSize: 12, paddingHorizontal: pad },
       composer: {
@@ -208,17 +148,6 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
     };
   }, [theme, layout.compact]);
 
-  const renderBlocks = (text: string) =>
-    splitBlocks(text).map((block, index) => (
-      <Text
-        key={index}
-        selectable
-        style={block.kind === "code" ? styles.code : block.kind === "quote" ? styles.quote : styles.text}
-      >
-        {block.text}
-      </Text>
-    ));
-
   const running = agent?.status === "running" || agent?.status === "initializing";
   const canSend = Boolean(draft.trim()) && !sending;
 
@@ -249,8 +178,8 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
       >
         {turns === null ? <Text style={styles.muted}>{t("loading")}</Text> : null}
         {turns?.map((turn, index) => (
-          <View key={index} style={turn.role === "user" ? styles.userTurn : styles.assistantTurn}>
-            {renderBlocks(turn.text)}
+          <View key={index} style={turn.role === "user" ? styles.userTurn : undefined}>
+            <Markdown>{turn.text}</Markdown>
           </View>
         ))}
       </ScrollView>
