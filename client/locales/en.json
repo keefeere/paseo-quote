@@ -28,5 +28,10 @@
   "openAsTabLabel": "Open the side chat as a tab",
   "loading": "Loading…",
   "followUpPlaceholder": "Ask a follow-up…",
-  "sendLabel": "Send to the side chat"
+  "sendLabel": "Send to the side chat",
+  "startingSideChat": "Starting the side chat…",
+  "sideChatNotShown": "The side chat started, but its panel could not be opened.",
+  "quoteFromFile": "From `{{name}}`:",
+  "quoteFromTerminal": "From the terminal `{{name}}`:",
+  "quoteFromTerminalUnnamed": "From the terminal:"
 }

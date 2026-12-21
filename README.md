@@ -1,7 +1,7 @@
 # Quote for Paseo
 
-Reply to a piece of an agent's answer instead of the whole thing. Select text in a chat and a
-small bar appears above it.
+Reply to a piece of an agent's answer instead of the whole thing. Select text in a chat, a
+terminal, or a file preview and a small bar appears above it.
 
 ![The selection bar above highlighted chat text](images/01-selection-bar.png)
 
@@ -30,6 +30,18 @@ the main chat and is archived with it.
 
 ![A side chat in the right-hand panel](images/04-side-chat.png)
 
+### Terminal and file previews
+
+The bar also works on text selected in a terminal tab and in file panels (Markdown preview and the
+source view). These have no chat of their own, so the bar names the agent it will use (`→ title`):
+
+1. the agent shown in another split pane, if there is exactly one;
+2. otherwise the agent you last worked with in this workspace, while its tab is still open;
+3. otherwise none: Quote, Reply, and Side chat are off and only Copy is left.
+
+Quote and Add to chat append to that agent's message box and switch to it. Terminal text is quoted
+as code. HTML previews are not supported: they run in a sandboxed frame a plugin cannot read.
+
 ### Copy
 
 Copies the selection as Markdown: lists, tables, emphasis, and code fences survive.
@@ -43,7 +55,7 @@ The selection bar and the side chat panel follow the app language: English and U
 
 ## Install
 
-Requires Paseo 0.10.1 or later. Enable plugins under **Settings → Plugins**, then:
+Requires Paseo 0.17 or later. Enable plugins under **Settings → Plugins**, then:
 
 ```bash
 paseo plugin install npm:paseo-quote
@@ -70,9 +82,9 @@ Dismiss the bar by clicking elsewhere. Esc in the chat itself is Paseo's "interr
 
 - Desktop and web apps only. iOS and Android route selection through the system menu, which a
   plugin cannot extend.
-- Paseo has no plugin API for the message box, so the plugin works with the app's markup. The
-  selectors it relies on are listed at the top of `client/web.ts`; a later Paseo release may need
-  an update.
+- Selections are read from the app's markup, and a terminal selection through xterm's copy
+  handler. The selectors it relies on are listed at the top of `client/web.ts`; a later Paseo
+  release may need an update.
 - With **Default send** set to queue, a reply sent while the agent runs waits in the plugin, not in
   the message box's queue, and is lost if the app reloads first.
 - A side chat is a fresh session: Paseo cannot fork a conversation. It sees the quote, the

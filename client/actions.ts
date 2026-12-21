@@ -61,10 +61,15 @@ export interface SideChat {
  * Starts a child agent next to `agentId` with the same provider, model, mode,
  * and thinking level. Its first message is the quote and the question; the
  * recent main-chat turns travel as instructions so the question has context.
+ *
+ * Creation resolves only once the provider has taken the first prompt, which
+ * can take seconds. `onAgentReady` fires as soon as the agent exists, so the
+ * caller can show it while the prompt is still starting.
  */
 export async function startSideChat(
   client: PluginClientContext,
   input: { agentId: string; quote: string; question: string },
+  onAgentReady?: (side: SideChat) => void,
 ): Promise<SideChat> {
   const paseo = client.paseo;
   const t = (key: Parameters<typeof messages.message>[0]) => client.i18n.t(messages, key);
@@ -76,7 +81,14 @@ export async function startSideChat(
   if (!workspaceId) throw new Error(t("mainChatNoWorkspace"));
 
   const model = snapshot.model ?? snapshot.runtimeInfo?.model ?? null;
+  let announced = false;
   const child = await paseo.workspaces.ref(workspaceId).agents.create({
+    onEvent(creation) {
+      if (announced || !creation.agentId) return;
+      if (creation.phase !== "agent_ready" && creation.phase !== "prompt_started") return;
+      announced = true;
+      onAgentReady?.({ agentId: creation.agentId, workspaceId });
+    },
     config: {
       provider: model ? `${snapshot.provider}/${model}` : snapshot.provider,
       modeId: snapshot.currentModeId ?? undefined,

@@ -8,6 +8,8 @@ export interface QuoteSource {
   text: string;
   /** Set when the whole selection sits inside one code block, code span, or tool output. */
   code: { language: string | null } | null;
+  /** Where the text came from, such as a file or a terminal; shown above the quote. */
+  caption?: string | null;
 }
 
 /**
@@ -17,6 +19,13 @@ export interface QuoteSource {
  * to the next reader and to the model. A single line of code stays a quote.
  */
 export function formatQuote(source: QuoteSource): string {
+  const body = formatBody(source);
+  if (!source.caption) return body;
+  // A fence ends the caption's blockquote; a quote needs an empty quoted line to stay apart.
+  return body.startsWith(">") ? `> ${source.caption}\n>\n${body}` : `> ${source.caption}\n${body}`;
+}
+
+function formatBody(source: QuoteSource): string {
   const code = source.code;
   // Code keeps its indentation; prose loses the stray spaces a drag picks up.
   const text = code ? normalize(source.text) : normalize(source.text).trim();

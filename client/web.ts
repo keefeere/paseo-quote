@@ -1,12 +1,17 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginComposer } from "@getpaseo/plugin/client";
 import { copyText } from "@getpaseo/plugin/client/react-native";
 import { Platform } from "react-native";
-import { sendReply, startSideChat, type SendBehavior } from "./actions";
+import { sendReply, startSideChat, type SendBehavior, type SideChat } from "./actions";
 import { messages } from "./messages";
 import { formatQuote, formatReply, joinParagraph, type QuoteSource } from "./format";
 
 /*
- * The selection bar: Quote, Reply, Side chat, and Copy for text selected in a chat.
+ * The selection bar: Quote, Reply, Side chat, and Copy for text selected in a
+ * chat, a terminal, or a file panel (Markdown preview, source view).
+ *
+ * A chat quotes into its own message box. A terminal or a file has no agent of
+ * its own, so the bar targets the agent on screen beside it, or else the agent
+ * the user last worked with in this workspace; see `resolveTarget`.
  *
  * Web and desktop only. iOS and Android route selection through the platform
  * menu, which a plugin cannot extend.
@@ -25,7 +30,7 @@ import { formatQuote, formatReply, joinParagraph, type QuoteSource } from "./for
  */
 
 // ---------------------------------------------------------------------------
-// Host DOM contract (Paseo 0.10)
+// Host DOM contract (Paseo 0.17)
 
 /** One chat transcript. Inactive tabs keep theirs mounted with `display: none`. */
 const CHAT_SCROLL = '[data-testid="agent-chat-scroll"]';
@@ -39,8 +44,21 @@ const AGENT_TAB_PREFIX = "workspace-tab-agent_";
 const CODE_BLOCK = '[data-paseo-markdown-tag="pre"]';
 const CODE_SPAN = '[data-paseo-markdown-tag="code"]';
 const CODE_LANGUAGE_ATTRIBUTE = "data-paseo-markdown-language";
-/** Monospace surfaces such as tool output. */
+/** Monospace surfaces such as tool output and the source view. */
 const CODE_SURFACE = "[data-pmono]";
+/** A file panel: Markdown preview or the source view. */
+const FILE_PANE = '[data-testid="workspace-file-pane"]';
+/**
+ * The xterm root. Its selection is drawn, not DOM, but xterm answers a `copy`
+ * event on this element with the selected text.
+ */
+const TERMINAL = ".xterm";
+/** The selected tab of a pane; its test id names the target, such as `file_<path>`. */
+const SELECTED_TAB = '[data-testid^="workspace-tab-"][aria-selected="true"]';
+const FILE_TAB_PREFIX = "workspace-tab-file_";
+const TERMINAL_TAB_PREFIX = "workspace-tab-terminal_";
+/** Any agent tab, selected or not. */
+const AGENT_TAB = '[data-testid^="workspace-tab-agent_"]';
 
 // ---------------------------------------------------------------------------
 // The DOM this module uses. The plugin typechecks without the DOM library.
@@ -64,6 +82,8 @@ interface DomEvent {
 
 interface DomPointerEvent extends DomEvent {
   readonly pointerType?: string;
+  readonly clientX: number;
+  readonly clientY: number;
 }
 
 interface DomKeyboardEvent extends DomEvent {
@@ -167,6 +187,7 @@ declare const window: DomEventTarget & {
 };
 declare const document: DomEventTarget & {
   readonly body: DomElement;
+  querySelectorAll(selector: string): ArrayLike<DomElement>;
   createElement(tag: "div"): DomElement;
   createElement(tag: "textarea"): DomTextArea;
   execCommand(command: "insertText", showUi: boolean, value: string): boolean;
@@ -209,7 +230,10 @@ function modKey(): string {
 // ---------------------------------------------------------------------------
 // Reading a selection
 
+type Surface = "chat" | "file" | "terminal";
+
 interface Snapshot {
+  surface: Surface;
   source: QuoteSource;
   /** Rendered text, for the preview. */
   preview: string;
@@ -217,8 +241,34 @@ interface Snapshot {
   last: DomRect;
   /** Where the selection's text is taken from; supplies the popup colors. */
   anchor: DomElement;
+  /** The chat's own message box. Null outside a chat: those insert through the composer API. */
   composer: DomTextArea | null;
   agentId: string | null;
+  /** Quote and Add can land somewhere. */
+  insertable: boolean;
+  /** The target agent's tab title, shown for selections outside a chat. */
+  targetLabel: string | null;
+  /** The file or terminal the text came from; becomes the quote's caption. */
+  origin: Origin | null;
+}
+
+interface Origin {
+  kind: "file" | "terminal";
+  /** File path or terminal title; null when the pane does not say. */
+  name: string | null;
+}
+
+/** Where the pointer was released; the only position a terminal selection has. */
+interface Pointer {
+  x: number;
+  y: number;
+  target: DomNode | null;
+}
+
+/** The agent a selection outside a chat goes to. */
+interface Target {
+  agentId: string;
+  label: string | null;
 }
 
 function elementOf(node: DomNode | null): DomElement | null {
@@ -226,11 +276,32 @@ function elementOf(node: DomNode | null): DomElement | null {
   return node.nodeType === ELEMENT_NODE ? (node as DomElement) : node.parentElement;
 }
 
+/** The chat transcript or file panel an element belongs to. */
+function surfaceRoot(element: DomElement | null): { surface: Surface; root: DomElement } | null {
+  const chat = element?.closest(CHAT_SCROLL);
+  if (chat) return { surface: "chat", root: chat };
+  const file = element?.closest(FILE_PANE);
+  if (file && !element!.closest("textarea, input")) return { surface: "file", root: file };
+  return null;
+}
+
+/** The selection the user just made, in the DOM or, failing that, in a terminal. */
+function readSnapshot(
+  ignore: DomElement,
+  pointer: Pointer | null,
+  remembered: string | null,
+): Snapshot | null {
+  return (
+    readDomSnapshot(ignore, remembered) ??
+    (pointer ? readTerminalSnapshot(pointer, remembered) : null)
+  );
+}
+
 /**
- * The live selection, or null unless it is non-empty and both of its ends sit
- * in the same chat transcript.
+ * The live DOM selection, or null unless it is non-empty and both of its ends
+ * sit in the same chat transcript or file panel.
  */
-function readSnapshot(ignore: DomElement): Snapshot | null {
+function readDomSnapshot(ignore: DomElement, remembered: string | null): Snapshot | null {
   const selection = window.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
   const preview = selection.toString().trim();
@@ -240,8 +311,8 @@ function readSnapshot(ignore: DomElement): Snapshot | null {
   const start = elementOf(range.startContainer);
   const end = elementOf(range.endContainer);
   if (!start || !end || ignore.contains(start)) return null;
-  const transcript = start.closest(CHAT_SCROLL);
-  if (!transcript || end.closest(CHAT_SCROLL) !== transcript) return null;
+  const surface = surfaceRoot(start);
+  if (!surface || surfaceRoot(end)?.root !== surface.root) return null;
 
   const rects = range.getClientRects();
   const bounds = range.getBoundingClientRect();
@@ -249,15 +320,148 @@ function readSnapshot(ignore: DomElement): Snapshot | null {
   const last = rects.length > 0 ? rects[rects.length - 1]! : bounds;
   if (first.width === 0 && first.height === 0) return null;
 
-  return {
-    source: readSource(selection, range, start),
-    preview,
-    first,
-    last,
-    anchor: start,
-    composer: usableComposer(nearestUnique(transcript, COMPOSER) as DomTextArea | null),
-    agentId: agentIdOf(nearestUnique(transcript, ACTIVE_AGENT_TAB)),
+  const source = readSource(selection, range, start);
+  if (surface.surface === "chat") {
+    const composer = usableComposer(nearestUnique(surface.root, COMPOSER) as DomTextArea | null);
+    return {
+      surface: "chat",
+      source,
+      preview,
+      first,
+      last,
+      anchor: start,
+      composer,
+      agentId: agentIdOf(nearestUnique(surface.root, ACTIVE_AGENT_TAB)),
+      insertable: Boolean(composer),
+      targetLabel: null,
+      origin: null,
+    };
+  }
+  const path = selectedTabId(start, FILE_TAB_PREFIX);
+  if (source.code && path) source.code = { language: languageOf(path) };
+  return withTarget(
+    {
+      surface: "file",
+      source,
+      preview,
+      first,
+      last,
+      anchor: start,
+      origin: { kind: "file", name: path },
+    },
+    remembered,
+  );
+}
+
+/** The selected tab of the pane holding `element`. */
+function selectedTab(element: DomElement): DomElement | null {
+  const pane = element.closest(PANE);
+  return pane ? Array.from(pane.querySelectorAll(SELECTED_TAB)).find(isVisible) ?? null : null;
+}
+
+/** What the selected tab's test id says after `prefix`, when it is that kind of tab. */
+function selectedTabId(element: DomElement, prefix: string): string | null {
+  const testId = selectedTab(element)?.getAttribute("data-testid");
+  return testId?.startsWith(prefix) ? testId.slice(prefix.length) || null : null;
+}
+
+const FILENAME_LANGUAGES: Record<string, string> = {
+  dockerfile: "dockerfile",
+  makefile: "makefile",
+};
+const EXTENSION_LANGUAGES: Record<string, string> = {
+  md: "markdown",
+  yml: "yaml",
+  mjs: "js",
+  cjs: "js",
+  h: "c",
+  hpp: "cpp",
+};
+
+/** A fence language for `path`: its extension, which most highlighters accept. */
+function languageOf(path: string): string | null {
+  const base = (path.split(/[\\/]/).pop() ?? "").toLowerCase();
+  const known = FILENAME_LANGUAGES[base];
+  if (known) return known;
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0) return null;
+  const extension = base.slice(dot + 1);
+  if (!/^[a-z0-9+#-]{1,12}$/.test(extension)) return null;
+  return EXTENSION_LANGUAGES[extension] ?? extension;
+}
+
+/** The terminal selection under `pointer`, read through xterm's own copy handler. */
+function readTerminalSnapshot(pointer: Pointer, remembered: string | null): Snapshot | null {
+  const terminal = elementOf(pointer.target)?.closest(TERMINAL) ?? null;
+  if (!terminal) return null;
+  const text = hostMarkdown(terminal);
+  const preview = text?.trim();
+  if (!text || !preview) return null;
+  const at: DomRect = {
+    left: pointer.x,
+    right: pointer.x,
+    top: pointer.y - 9,
+    bottom: pointer.y + 9,
+    width: 0,
+    height: 18,
   };
+  const tab = selectedTabId(terminal, TERMINAL_TAB_PREFIX) ? selectedTab(terminal) : null;
+  const name = tab?.textContent?.replace(/\s+/g, " ").trim() || null;
+  return withTarget(
+    {
+      surface: "terminal",
+      origin: { kind: "terminal", name },
+      source: { text, code: { language: "console" } },
+      preview,
+      first: at,
+      last: at,
+      anchor: terminal,
+    },
+    remembered,
+  );
+}
+
+function withTarget(
+  base: Pick<
+    Snapshot,
+    "surface" | "source" | "preview" | "first" | "last" | "anchor" | "origin"
+  >,
+  remembered: string | null,
+): Snapshot {
+  const target = resolveTarget(remembered);
+  return {
+    ...base,
+    composer: null,
+    agentId: target?.agentId ?? null,
+    insertable: Boolean(target),
+    targetLabel: target?.label ?? null,
+  };
+}
+
+/**
+ * The agent a terminal or file selection goes to:
+ * 1. the one agent shown in another split pane;
+ * 2. else the agent the user last worked with, while its tab is open here;
+ * 3. else none, and only Copy stays enabled.
+ * With several agents on screen, the remembered one wins when it is among them;
+ * otherwise there is no answer, because a wrong one is worse.
+ */
+function resolveTarget(remembered: string | null): Target | null {
+  const onScreen = visibleAll(ACTIVE_AGENT_TAB)
+    .map(agentIdOf)
+    .filter((id): id is string => id !== null);
+  const unique = [...new Set(onScreen)];
+  let agentId: string | null = null;
+  if (unique.length === 1) agentId = unique[0]!;
+  else if (remembered && (unique.length === 0 || unique.includes(remembered))) agentId = remembered;
+  if (!agentId) return null;
+  const tab = visibleAll(AGENT_TAB).find((candidate) => agentIdOf(candidate) === agentId);
+  if (!tab) return null;
+  return { agentId, label: tab.textContent?.replace(/\s+/g, " ").trim() || null };
+}
+
+function visibleAll(selector: string): DomElement[] {
+  return Array.from(document.querySelectorAll(selector)).filter(isVisible);
 }
 
 /**
@@ -285,6 +489,19 @@ function usableComposer(input: DomTextArea | null): DomTextArea | null {
 function agentIdOf(tab: DomElement | null): string | null {
   const testId = tab?.getAttribute("data-testid");
   return testId?.startsWith(AGENT_TAB_PREFIX) ? testId.slice(AGENT_TAB_PREFIX.length) || null : null;
+}
+
+/**
+ * The agent whose tab or chat `element` sits in: the agent tab itself, or the
+ * selected agent tab of its pane.
+ */
+function agentAt(element: DomElement | null): string | null {
+  if (!element) return null;
+  const tab = agentIdOf(element.closest(AGENT_TAB));
+  if (tab) return tab;
+  const pane = element.closest(PANE);
+  const active = pane ? Array.from(pane.querySelectorAll(ACTIVE_AGENT_TAB)).find(isVisible) : null;
+  return agentIdOf(active ?? null);
 }
 
 function readSource(selection: DomSelection, range: DomRange, start: DomElement): QuoteSource {
@@ -381,7 +598,7 @@ function luminance([r, g, b]: Rgba): number {
 
 function applyPalette(host: DomElement, anchor: DomElement): void {
   const style = window.getComputedStyle(anchor);
-  const foreground = parseColor(style.color) ?? [220, 220, 220, 1];
+  let foreground = parseColor(style.color) ?? [220, 220, 220, 1];
   let background: Rgba | null = null;
   for (let node: DomElement | null = anchor; node && !background; node = node.parentElement) {
     const color = parseColor(window.getComputedStyle(node).backgroundColor);
@@ -389,6 +606,11 @@ function applyPalette(host: DomElement, anchor: DomElement): void {
   }
   background ??= luminance(foreground) > 0.5 ? [24, 24, 27, 1] : [250, 250, 250, 1];
   const dark = luminance(background) < 0.5;
+  // A canvas surface such as xterm draws its text itself; its CSS color is inherited
+  // from the page and may not contrast with its background.
+  if (Math.abs(luminance(foreground) - luminance(background)) < 0.4) {
+    foreground = dark ? [230, 230, 232, 1] : [24, 24, 27, 1];
+  }
   const surface = mix(background, foreground, dark ? 0.07 : 0.025);
 
   const tokens: Array<[string, string]> = [
@@ -462,6 +684,16 @@ button {
 button:hover:not(:disabled) { background: var(--pq-hover); }
 button:disabled { opacity: 0.4; cursor: default; }
 button[hidden] { display: none; }
+.target {
+  max-width: 180px;
+  padding: 0 6px 0 4px;
+  color: var(--pq-faint);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.target[hidden] { display: none; }
 .icon-only { padding: 5px 7px; }
 .divider { width: 1px; align-self: stretch; margin: 4px 2px; background: var(--pq-border); }
 .quote {
@@ -492,6 +724,7 @@ const MARKUP = `
     <button data-action="quote">${svg(ICON.quote)}</button>
     <button data-action="reply">${svg(ICON.reply)}</button>
     <button data-action="side">${svg(ICON.side)}</button>
+    <span class="target" hidden></span>
     <span class="divider"></span>
     <button data-action="copy" class="icon-only">${svg(ICON.copy)}</button>
   </div>
@@ -511,6 +744,113 @@ const MARKUP = `
 `;
 
 type Mode = "hidden" | "bar" | "reply" | "side";
+
+// ---------------------------------------------------------------------------
+// The toast: progress and errors of work that outlives the card
+
+const TOAST_STYLE = `
+:host { all: initial; }
+.toast {
+  box-sizing: border-box;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 8px 12px;
+  font-family: var(--pq-font);
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--pq-fg);
+  background: var(--pq-bg);
+  border: 1px solid var(--pq-border);
+  border-radius: 10px;
+  box-shadow: var(--pq-shadow);
+  overflow-wrap: anywhere;
+  cursor: default;
+}
+.toast[data-kind="error"] { color: var(--pq-danger); cursor: pointer; }
+`;
+
+const TOAST_ERROR_MS = 8000;
+
+interface Toast {
+  /** `anchor` supplies the colors; null keeps the last ones. */
+  show(text: string, kind: "progress" | "error", anchor: DomElement | null): void;
+  hide(): void;
+  remove(): void;
+}
+
+function createToast(): Toast {
+  const host = document.createElement("div");
+  host.setAttribute("data-paseo-quote-toast", "");
+  for (const [property, value] of [
+    ["position", "fixed"],
+    ["right", "16px"],
+    ["bottom", "16px"],
+    ["z-index", "2147483000"],
+    ["display", "none"],
+    ["margin", "0"],
+    ["padding", "0"],
+  ] as const) {
+    host.style.setProperty(property, value, "important");
+  }
+  const shadow = host.attachShadow({ mode: "open" });
+  shadow.innerHTML = `<style>${TOAST_STYLE}</style><div class="toast" role="status"></div>`;
+  const body = shadow.querySelector(".toast")!;
+  document.body.appendChild(host);
+
+  let timer = 0;
+  const hide = () => {
+    window.clearTimeout(timer);
+    host.style.setProperty("display", "none", "important");
+  };
+  const onClick: DomListener = () => {
+    if (body.getAttribute("data-kind") === "error") hide();
+  };
+  body.addEventListener("click", onClick);
+  return {
+    show(text, kind, anchor) {
+      window.clearTimeout(timer);
+      if (anchor) applyPalette(host, anchor);
+      body.textContent = text;
+      body.setAttribute("data-kind", kind);
+      body.setAttribute("role", kind === "error" ? "alert" : "status");
+      host.style.setProperty("display", "block", "important");
+      if (kind === "error") timer = window.setTimeout(hide, TOAST_ERROR_MS);
+    },
+    hide,
+    remove() {
+      window.clearTimeout(timer);
+      body.removeEventListener("click", onClick);
+      host.remove();
+    },
+  };
+}
+
+const OPEN_RETRY_MS = 250;
+const OPEN_DEADLINE_MS = 30_000;
+
+/**
+ * Opens the side chat panel once the app knows the new agent. The host refuses
+ * a panel for an agent its state has not received yet, which is the usual case
+ * right after creation.
+ */
+function openSideChatPanel(owner: PluginClientContext, side: SideChat): Promise<boolean> {
+  const deadline = Date.now() + OPEN_DEADLINE_MS;
+  return new Promise((resolve) => {
+    const attempt = () => {
+      try {
+        owner.openPanel("side-chat", {
+          workspaceId: side.workspaceId,
+          agentId: side.agentId,
+          location: "explorer",
+        });
+        resolve(true);
+      } catch {
+        if (Date.now() >= deadline) resolve(false);
+        else window.setTimeout(attempt, OPEN_RETRY_MS);
+      }
+    };
+    attempt();
+  });
+}
 
 const GAP = 8;
 
@@ -534,6 +874,8 @@ interface QuoteRegistry {
   readonly clients: PluginClientContext[];
   readonly owners: Map<string, PluginClientContext>;
   dispose: (() => void) | null;
+  /** The agent whose chat or tab the user last pressed or focused. */
+  lastAgent: string | null;
 }
 
 const REGISTRY_KEY = "__paseoQuoteV1";
@@ -541,7 +883,48 @@ const PROBE_TIMEOUT_MS = 15_000;
 
 function registry(): QuoteRegistry {
   const scope = globalThis as unknown as Record<string, QuoteRegistry | undefined>;
-  return (scope[REGISTRY_KEY] ??= { clients: [], owners: new Map(), dispose: null });
+  return (scope[REGISTRY_KEY] ??= {
+    clients: [],
+    owners: new Map(),
+    dispose: null,
+    lastAgent: null,
+  });
+}
+
+/** The composer of `agentId`, from the installation whose host knows the agent. */
+function composerOf(state: QuoteRegistry, agentId: string): PluginComposer | null {
+  const cached = state.owners.get(agentId);
+  const ordered = cached ? [cached, ...state.clients.filter((c) => c !== cached)] : state.clients;
+  for (const candidate of ordered) {
+    if (!state.clients.includes(candidate)) continue;
+    const [composer] = candidate.composers({ agentId });
+    if (composer) {
+      state.owners.set(agentId, candidate);
+      return composer;
+    }
+  }
+  return null;
+}
+
+/**
+ * Appends `snippet` to the agent's message box through the composer API and
+ * puts the cursor after it; Paseo opens the agent's tab when it is not on screen.
+ */
+async function appendThroughApi(
+  state: QuoteRegistry,
+  agentId: string,
+  snippet: string,
+): Promise<boolean> {
+  const composer = composerOf(state, agentId);
+  if (!composer) return false;
+  const next = composer.prompt + joinParagraph(composer.prompt, snippet);
+  composer.setPrompt(next);
+  try {
+    await composer.focus({ selection: { start: next.length, end: next.length } });
+  } catch {
+    // The text is in the message box either way.
+  }
+  return true;
 }
 
 /** The first daemon that resolves the agent; `null` when none does. */
@@ -583,6 +966,7 @@ async function findOwner(
   if (clients.length === 1) return clients[0]!;
   const cached = owners.get(agentId);
   if (cached && clients.includes(cached)) return cached;
+  if (composerOf(state, agentId)) return owners.get(agentId)!;
   const owner = await probeOwner([...clients], agentId);
   if (!owner) throw new Error(notFound);
   owners.set(agentId, owner);
@@ -639,8 +1023,28 @@ function createSelectionBar(state: QuoteRegistry): () => void {
 
   const t = (
     key: Parameters<typeof messages.message>[0],
-    args?: { mod: string },
-  ): string => state.clients[0]!.i18n.t(messages, key, args ? { mod: args.mod } : undefined);
+    args?: Record<string, string>,
+  ): string =>
+    (state.clients[0]!.i18n.t as (
+      resource: typeof messages,
+      key: Parameters<typeof messages.message>[0],
+      args?: Record<string, string>,
+    ) => string)(messages, key, args);
+
+  /** The selection with its caption, in the app language. */
+  const sourceOf = (current: Snapshot): QuoteSource => {
+    const origin = current.origin;
+    if (!origin) return current.source;
+    const caption =
+      origin.kind === "file"
+        ? origin.name
+          ? t("quoteFromFile", { name: origin.name })
+          : null
+        : origin.name
+          ? t("quoteFromTerminal", { name: origin.name })
+          : t("quoteFromTerminalUnnamed");
+    return { ...current.source, caption };
+  };
 
   const setButton = (action: string, icon: keyof typeof ICON, label: string, title?: string) => {
     const target = button(action);
@@ -694,13 +1098,16 @@ function createSelectionBar(state: QuoteRegistry): () => void {
   }
   host.appendChild(field);
   document.body.appendChild(host);
+  const toast = createToast();
 
   let mode: Mode = "hidden";
   let snapshot: Snapshot | null = null;
   let busy = false;
   let pending = 0;
   let flashTimer = 0;
-  let touchTranscript: DomElement | null = null;
+  /** The chat or file panel a touch started in; touch selection there may finish late. */
+  let touchSurface: DomElement | null = null;
+  const targetLabel = shadow.querySelector(".target")!;
 
   const setError = (message: string) => {
     error.textContent = message;
@@ -754,9 +1161,15 @@ function createSelectionBar(state: QuoteRegistry): () => void {
     mode = "bar";
     panel.setAttribute("data-mode", "bar");
     renderTexts();
-    button("quote").disabled = !next.composer;
-    button("reply").disabled = !next.composer && !next.agentId;
+    button("quote").disabled = !next.insertable;
+    button("reply").disabled = !next.insertable && !next.agentId;
     button("side").disabled = !next.agentId;
+    // Outside a chat the destination is a guess, so name it.
+    const label = next.surface === "chat" ? null : next.targetLabel;
+    targetLabel.textContent = label ? `→ ${label}` : "";
+    targetLabel.hidden = !label;
+    if (label) targetLabel.setAttribute("title", label);
+    else targetLabel.removeAttribute("title");
     button("copy").innerHTML = svg(ICON.copy);
     applyPalette(host, next.anchor);
     host.style.setProperty("display", "block", "important");
@@ -771,7 +1184,7 @@ function createSelectionBar(state: QuoteRegistry): () => void {
     setError("");
     field.value = "";
     const canSend = Boolean(snapshot.agentId);
-    const canAdd = Boolean(snapshot.composer);
+    const canAdd = snapshot.insertable;
     button("add").hidden = kind !== "reply" || !canAdd;
     button("send").hidden = kind !== "reply" || !canSend;
     button("ask").hidden = kind !== "side";
@@ -787,13 +1200,33 @@ function createSelectionBar(state: QuoteRegistry): () => void {
       field.placeholder = t("sidePlaceholder");
       hint.textContent = t("hintAsk");
     }
+    if (snapshot.surface !== "chat" && snapshot.targetLabel) {
+      hint.textContent = `→ ${snapshot.targetLabel} · ${hint.textContent}`;
+    }
     place(snapshot.last, "below");
     field.focus({ preventScroll: true });
   };
 
+  /** Appends to the chat's own message box, or through the API outside a chat. */
+  const insert = async (current: Snapshot, snippet: string): Promise<boolean> => {
+    if (current.composer) return appendToComposer(current.composer, snippet);
+    if (!current.insertable || !current.agentId) return false;
+    return appendThroughApi(state, current.agentId, snippet);
+  };
+
   const quote = () => {
-    if (!snapshot?.composer) return;
-    if (appendToComposer(snapshot.composer, `${formatQuote(snapshot.source)}\n\n`)) hide();
+    const current = snapshot;
+    if (!current?.insertable || busy) return;
+    busy = true;
+    void insert(current, `${formatQuote(sourceOf(current))}\n\n`).then(
+      (landed) => {
+        busy = false;
+        if (landed && snapshot === current) hide();
+      },
+      () => {
+        busy = false;
+      },
+    );
   };
 
   const copy = () => {
@@ -807,12 +1240,12 @@ function createSelectionBar(state: QuoteRegistry): () => void {
   };
 
   const addReply = () => {
-    if (!snapshot?.composer || busy) return;
-    if (appendToComposer(snapshot.composer, formatReply(snapshot.source, field.value))) {
-      hide();
-    } else {
-      setError(t("errorMessageBox"));
-    }
+    const current = snapshot;
+    if (!current?.insertable || busy) return;
+    const text = formatReply(sourceOf(current), field.value);
+    void run(async () => {
+      if (!(await insert(current, text))) throw new Error(t("errorMessageBox"));
+    });
   };
 
   /** Runs `work`, then closes; a returned note stays on screen for a moment first. */
@@ -840,7 +1273,7 @@ function createSelectionBar(state: QuoteRegistry): () => void {
     const current = snapshot;
     if (!current?.agentId || !field.value.trim()) return;
     const agentId = current.agentId;
-    const text = formatReply(current.source, field.value);
+    const text = formatReply(sourceOf(current), field.value);
     void run(async () => {
       const owner = await findOwner(state, agentId, t("agentNotFound"));
       const outcome = await sendReply(owner, agentId, text, readSendBehavior());
@@ -848,24 +1281,38 @@ function createSelectionBar(state: QuoteRegistry): () => void {
     });
   };
 
+  /**
+   * Starting an agent takes seconds, so the card closes at once and a toast
+   * tracks the start. The panel opens as soon as the agent exists, before its
+   * first prompt has started.
+   */
   const askSide = () => {
     const current = snapshot;
-    if (!current?.agentId || !field.value.trim()) return;
+    if (!current?.agentId || !field.value.trim() || busy) return;
     const agentId = current.agentId;
     const question = field.value;
-    void run(async () => {
-      const owner = await findOwner(state, agentId, t("agentNotFound"));
-      const side = await startSideChat(owner, {
-        agentId,
-        quote: formatQuote(current.source),
-        question,
-      });
-      owner.openPanel("side-chat", {
-        workspaceId: side.workspaceId,
-        agentId: side.agentId,
-        location: "explorer",
-      });
-    });
+    const quoted = formatQuote(sourceOf(current));
+    toast.show(t("startingSideChat"), "progress", current.anchor);
+    hide();
+    void (async () => {
+      try {
+        const owner = await findOwner(state, agentId, t("agentNotFound"));
+        let opening: Promise<boolean> | null = null;
+        const open = (side: SideChat) => {
+          opening ??= openSideChatPanel(owner, side).then((opened) => {
+            if (opened) toast.hide();
+            return opened;
+          });
+          return opening;
+        };
+        const side = await startSideChat(owner, { agentId, quote: quoted, question }, (ready) => {
+          void open(ready);
+        });
+        if (!(await open(side))) throw new Error(t("sideChatNotShown"));
+      } catch (cause) {
+        toast.show(cause instanceof Error ? cause.message : String(cause), "error", null);
+      }
+    })();
   };
 
   const actions: Record<string, () => void> = {
@@ -908,7 +1355,7 @@ function createSelectionBar(state: QuoteRegistry): () => void {
     const defer = event.ctrlKey || event.metaKey;
     if (mode === "side") {
       askSide();
-    } else if (snapshot?.agentId && (!defer || !snapshot.composer)) {
+    } else if (snapshot?.agentId && (!defer || !snapshot.insertable)) {
       send();
     } else {
       addReply();
@@ -916,32 +1363,55 @@ function createSelectionBar(state: QuoteRegistry): () => void {
   };
   field.addEventListener("keydown", onFieldKeyDown);
 
+  let pendingPointer: Pointer | null = null;
   const sync = () => {
     pending = 0;
+    const pointer = pendingPointer;
+    pendingPointer = null;
     if (mode === "reply" || mode === "side") return;
-    const next = readSnapshot(host);
-    if (next) showBar(next);
-    else if (mode === "bar") hide();
+    const next = readSnapshot(host, pointer, state.lastAgent);
+    if (next) {
+      if (next.surface === "chat" && next.agentId) state.lastAgent = next.agentId;
+      showBar(next);
+    } else if (mode === "bar") hide();
   };
-  const schedule = () => {
-    if (pending === 0) pending = window.setTimeout(sync, 0);
+  const schedule = (pointer: Pointer | null = null) => {
+    if (pointer) pendingPointer = pointer;
+    if (pending !== 0) return;
+    // xterm settles its selection on mouseup and dblclick, after pointerup.
+    pending = window.setTimeout(sync, pointer ? 40 : 0);
   };
 
   const inside = (event: DomEvent) => event.target !== null && host.contains(event.target);
 
+  const noteAgent = (event: DomEvent) => {
+    if (inside(event)) return;
+    const agentId = agentAt(elementOf(event.target));
+    if (agentId) state.lastAgent = agentId;
+  };
+
   const onPointerDown: DomListener = (event) => {
     if (inside(event)) return;
-    touchTranscript =
+    // Read before the press switches tabs: pressing a terminal tab remembers the agent it leaves.
+    noteAgent(event);
+    touchSurface =
       (event as DomPointerEvent).pointerType === "touch"
-        ? elementOf(event.target)?.closest(CHAT_SCROLL) ?? null
+        ? surfaceRoot(elementOf(event.target))?.root ?? null
         : null;
     if (mode === "hidden") return;
     // An unsent reply survives a stray click; Escape or Cancel discards it.
     if ((mode === "reply" || mode === "side") && field.value.trim()) return;
     hide();
   };
-  const onPointerUp: DomListener = (event) => {
-    if (!inside(event)) schedule();
+  const onPointerUp: DomListener = (raw) => {
+    if (inside(raw)) return;
+    const event = raw as DomPointerEvent;
+    const inTerminal = Boolean(elementOf(event.target)?.closest(TERMINAL));
+    schedule(inTerminal ? { x: event.clientX, y: event.clientY, target: event.target } : null);
+  };
+  const onKeyDown: DomListener = (event) => {
+    // Typing into a terminal clears its selection without telling the DOM.
+    if (mode === "bar" && snapshot?.surface === "terminal" && !inside(event)) hide();
   };
   const onKeyUp: DomListener = (raw) => {
     const event = raw as DomKeyboardEvent;
@@ -950,35 +1420,41 @@ function createSelectionBar(state: QuoteRegistry): () => void {
   const onSelectionChange: DomListener = () => {
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed) {
-      if (mode === "bar") hide();
+      // A terminal selection is not a DOM selection; focus moving into xterm collapses the DOM one.
+      if (mode === "bar" && snapshot?.surface !== "terminal") hide();
       return;
     }
     // A long press or a selection handle may update the range after pointerup,
     // or after the browser cancels the pointer. Mouse selection still waits for release.
     if (
-      touchTranscript && selection.rangeCount === 1 &&
-      elementOf(selection.getRangeAt(0).startContainer)?.closest(CHAT_SCROLL) === touchTranscript
+      touchSurface && selection.rangeCount === 1 &&
+      surfaceRoot(elementOf(selection.getRangeAt(0).startContainer))?.root === touchSurface
     ) schedule();
   };
   const onContextMenu: DomListener = (event) => {
     if ((mode !== "hidden" && mode !== "bar") || event.defaultPrevented || inside(event)) return;
     const target = elementOf(event.target);
-    const transcript = target?.closest(CHAT_SCROLL);
-    if (!transcript || transcript !== touchTranscript) return;
+    const surface = surfaceRoot(target ?? null)?.root;
+    if (!surface || surface !== touchSurface) return;
     const pointerType = (event as DomPointerEvent).pointerType;
     if (pointerType && pointerType !== "touch") return;
     if (target?.closest('a, button, input, textarea, [contenteditable="true"]')) return;
-    const next = readSnapshot(host);
+    const next = readSnapshot(host, null, state.lastAgent);
     // Preserve the default menu if the gesture has not produced a usable selection.
-    if (!next?.composer || next.anchor.closest(CHAT_SCROLL) !== transcript) return;
+    if (!next?.insertable || surfaceRoot(next.anchor)?.root !== surface) return;
     event.preventDefault();
     showBar(next);
   };
   const onViewportChange: DomListener = () => {
-    if (mode === "bar") schedule();
+    if (mode !== "bar") return;
+    // A terminal selection is anchored at the pointer, which a scroll leaves behind.
+    if (snapshot?.surface === "terminal") hide();
+    else schedule();
   };
 
   document.addEventListener("pointerdown", onPointerDown, true);
+  document.addEventListener("focusin", noteAgent, true);
+  document.addEventListener("keydown", onKeyDown, true);
   document.addEventListener("pointerup", onPointerUp, true);
   document.addEventListener("keyup", onKeyUp, true);
   document.addEventListener("selectionchange", onSelectionChange);
@@ -990,6 +1466,8 @@ function createSelectionBar(state: QuoteRegistry): () => void {
     window.clearTimeout(pending);
     window.clearTimeout(flashTimer);
     document.removeEventListener("pointerdown", onPointerDown, true);
+    document.removeEventListener("focusin", noteAgent, true);
+    document.removeEventListener("keydown", onKeyDown, true);
     document.removeEventListener("pointerup", onPointerUp, true);
     document.removeEventListener("keyup", onKeyUp, true);
     document.removeEventListener("selectionchange", onSelectionChange);
@@ -1000,5 +1478,6 @@ function createSelectionBar(state: QuoteRegistry): () => void {
     panel.removeEventListener("click", onPanelClick);
     field.removeEventListener("keydown", onFieldKeyDown);
     host.remove();
+    toast.remove();
   };
 }

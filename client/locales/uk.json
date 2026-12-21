@@ -28,5 +28,10 @@
   "openAsTabLabel": "Відкрити бічний чат як вкладку",
   "loading": "Завантаження…",
   "followUpPlaceholder": "Додаткове запитання…",
-  "sendLabel": "Надіслати в бічний чат"
+  "sendLabel": "Надіслати в бічний чат",
+  "startingSideChat": "Запускаю бічний чат…",
+  "sideChatNotShown": "Бічний чат запущено, але його панель не вдалося відкрити.",
+  "quoteFromFile": "З `{{name}}`:",
+  "quoteFromTerminal": "З терміналу `{{name}}`:",
+  "quoteFromTerminalUnnamed": "З терміналу:"
 }
