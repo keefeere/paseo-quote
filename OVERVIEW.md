@@ -30,8 +30,10 @@ take several seconds; a notice shows the progress meanwhile.
 
 ## Limits
 
-- Desktop and web only. iOS and Android use the system selection menu, which a plugin cannot
-  extend.
+- Desktop and web support the selection bar. On Android (experimental), long-press text
+  in a completed assistant reply or a simple Draft card and check the overflow menu for
+  Quote, Reply and Side chat. Terminal and file selections remain desktop/web only.
+  iOS is unsupported. Other timeline plugins may take precedence for the same messages.
 - The plugin reads selections from the app's markup and terminal selections through the terminal's
   copy handler. A later Paseo release can break it.
 - HTML previews are not supported: they run in a sandboxed frame a plugin cannot read.
