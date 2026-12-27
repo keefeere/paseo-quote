@@ -80,8 +80,10 @@ Dismiss the bar by clicking elsewhere. Esc in the chat itself is Paseo's "interr
 
 ## Limitations
 
-- Desktop and web apps only. iOS and Android route selection through the system menu, which a
-  plugin cannot extend.
+- Desktop and web support the selection bar. On Android (experimental), long-press text
+  in a completed assistant reply or a simple Draft card and check the overflow menu for
+  Quote, Reply and Side chat. Terminal and file selections remain desktop/web only.
+  iOS is unsupported. Other timeline plugins may take precedence for the same messages.
 - Selections are read from the app's markup, and a terminal selection through xterm's copy
   handler. The selectors it relies on are listed at the top of `client/web.ts`; a later Paseo
   release may need an update.
@@ -104,6 +106,16 @@ paseo plugin reload quote
 On the Linux AppImage, `paseo` treats an existing absolute directory argument as "open project".
 Install from a local checkout with the parent-and-subpath form instead:
 `paseo plugin install "$(dirname "$PWD"):$(basename "$PWD")"`.
+
+## Android compatibility
+
+Android uses the existing EnrichedMarkdown native view when available. No custom APK
+is required. Streaming replies, complex interactive cards and app embeds stay with
+the host. Only literal Draft cards are parsed, without evaluating UI code.
+
+The JavaScript adapter in `client/markdown.js` is derived from Software Mansion’s
+[Enriched Markdown as shipped in Paseo v0.22.4](https://github.com/getpaseo/paseo/tree/v0.22.4/packages/react-native-enriched-markdown)
+([MIT license](client/markdown-LICENSE)). This internal view can change between releases.
 
 ## License
 
