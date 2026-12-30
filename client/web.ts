@@ -34,8 +34,12 @@ import { formatQuote, formatReply, joinParagraph, type QuoteSource } from "./for
 
 /** One chat transcript. Inactive tabs keep theirs mounted with `display: none`. */
 const CHAT_SCROLL = '[data-testid="agent-chat-scroll"]';
-/** The composer textarea. Every retained chat has one, visible or not. */
+/** The legacy composer textarea. Every retained chat has one, visible or not. */
 const COMPOSER = "textarea[data-composer-input]";
+/** The rich-text PromptEditor (ProseMirror). */
+const PROMPT_EDITOR = "[data-prompt-editor]";
+/** Read-only composer surface when editing is unavailable. */
+const READONLY_COMPOSER = '[data-testid="composer-readonly-content"]';
 /** A split-view pane; its tab row names the agent whose chat it shows. */
 const PANE = '[data-testid^="workspace-pane-"]';
 const ACTIVE_AGENT_TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
@@ -290,9 +294,10 @@ function readSnapshot(
   ignore: DomElement,
   pointer: Pointer | null,
   remembered: string | null,
+  canInsert: (agentId: string) => boolean,
 ): Snapshot | null {
   return (
-    readDomSnapshot(ignore, remembered) ??
+    readDomSnapshot(ignore, remembered, canInsert) ??
     (pointer ? readTerminalSnapshot(pointer, remembered) : null)
   );
 }
@@ -301,7 +306,11 @@ function readSnapshot(
  * The live DOM selection, or null unless it is non-empty and both of its ends
  * sit in the same chat transcript or file panel.
  */
-function readDomSnapshot(ignore: DomElement, remembered: string | null): Snapshot | null {
+function readDomSnapshot(
+  ignore: DomElement,
+  remembered: string | null,
+  canInsert: (agentId: string) => boolean,
+): Snapshot | null {
   const selection = window.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
   const preview = selection.toString().trim();
@@ -323,6 +332,11 @@ function readDomSnapshot(ignore: DomElement, remembered: string | null): Snapsho
   const source = readSource(selection, range, start);
   if (surface.surface === "chat") {
     const composer = usableComposer(nearestUnique(surface.root, COMPOSER) as DomTextArea | null);
+    const agentId = agentIdOf(nearestUnique(surface.root, ACTIVE_AGENT_TAB));
+    const promptEditor = nearestUnique(surface.root, PROMPT_EDITOR);
+    const readOnly =
+      promptEditor?.getAttribute("aria-readonly") === "true" ||
+      Boolean(nearestUnique(surface.root, READONLY_COMPOSER));
     return {
       surface: "chat",
       source,
@@ -331,8 +345,8 @@ function readDomSnapshot(ignore: DomElement, remembered: string | null): Snapsho
       last,
       anchor: start,
       composer,
-      agentId: agentIdOf(nearestUnique(surface.root, ACTIVE_AGENT_TAB)),
-      insertable: Boolean(composer),
+      agentId,
+      insertable: Boolean(composer) || Boolean(agentId && !readOnly && canInsert(agentId)),
       targetLabel: null,
       origin: null,
     };
@@ -1363,13 +1377,15 @@ function createSelectionBar(state: QuoteRegistry): () => void {
   };
   field.addEventListener("keydown", onFieldKeyDown);
 
+  const canInsertInto = (agentId: string) => Boolean(composerOf(state, agentId));
+
   let pendingPointer: Pointer | null = null;
   const sync = () => {
     pending = 0;
     const pointer = pendingPointer;
     pendingPointer = null;
     if (mode === "reply" || mode === "side") return;
-    const next = readSnapshot(host, pointer, state.lastAgent);
+    const next = readSnapshot(host, pointer, state.lastAgent, canInsertInto);
     if (next) {
       if (next.surface === "chat" && next.agentId) state.lastAgent = next.agentId;
       showBar(next);
@@ -1439,7 +1455,7 @@ function createSelectionBar(state: QuoteRegistry): () => void {
     const pointerType = (event as DomPointerEvent).pointerType;
     if (pointerType && pointerType !== "touch") return;
     if (target?.closest('a, button, input, textarea, [contenteditable="true"]')) return;
-    const next = readSnapshot(host, null, state.lastAgent);
+    const next = readSnapshot(host, null, state.lastAgent, canInsertInto);
     // Preserve the default menu if the gesture has not produced a usable selection.
     if (!next?.insertable || surfaceRoot(next.anchor)?.root !== surface) return;
     event.preventDefault();
